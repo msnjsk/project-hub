@@ -1,4 +1,4 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 
 import { ActivityService } from "../activity/activity.service";
@@ -10,6 +10,15 @@ import { completedAtFor } from "../projects/projects.rules";
 import { GithubClient } from "./github.client";
 import { buildCandidate, repositoryUrlFromRemote, type ProjectCandidate, type RawProject } from "./import.rules";
 import type { GithubAnalyseInput, ImportItem, ImportProjectsInput, LocalAnalyseInput } from "./imports.schemas";
+import {
+  describeFileError,
+  importedStatus,
+  planProjectFile,
+  projectFileSchema,
+  type ProjectFile,
+  type ProjectFileImportInput,
+  type ProjectFileSummary,
+} from "./project-file";
 
 export type DuplicateMatch = { projectId: string; projectCode: string; name: string; reason: "repository" | "name"; archived: boolean };
 export type AnalysedCandidate = ProjectCandidate & { duplicate: DuplicateMatch | null; error?: string };
@@ -75,6 +84,138 @@ export class ImportsService {
         language: null,
       })),
     );
+  }
+
+  /** Checks an export file and reports what it holds, without saving anything. */
+  async previewFile(file: unknown): Promise<ProjectFileSummary & { codeTaken: boolean; suggestedCode: string; duplicate: DuplicateMatch | null }> {
+    const parsed = this.parseFile(file);
+    const project = parsed.project;
+    const plan = planProjectFile(project);
+    const existing = await this.prisma.project.findMany({
+      select: { id: true, projectCode: true, name: true, repositoryUrl: true, archivedAt: true },
+    });
+    const taken = new Set(existing.map((item) => item.projectCode.toUpperCase()));
+    const codeTaken = taken.has(project.projectCode.toUpperCase());
+    let suggestedCode = project.projectCode;
+    if (codeTaken) {
+      const base = project.projectCode.replace(/-\d+$/, "").slice(0, 25);
+      for (let n = 2; n < 1000 && taken.has(suggestedCode.toUpperCase()); n += 1) suggestedCode = `${base}-${String(n).padStart(3, "0")}`;
+    }
+    const url = comparableUrl(project.repositoryUrl);
+    const match =
+      (url ? existing.find((item) => comparableUrl(item.repositoryUrl) === url) : undefined) ??
+      existing.find((item) => item.projectCode.toUpperCase() === project.projectCode.toUpperCase()) ??
+      existing.find((item) => item.name.trim().toLowerCase() === project.name.trim().toLowerCase());
+    const duplicate: DuplicateMatch | null = match
+      ? { projectId: match.id, projectCode: match.projectCode, name: match.name, reason: url && comparableUrl(match.repositoryUrl) === url ? "repository" : "name", archived: Boolean(match.archivedAt) }
+      : null;
+    return {
+      projectCode: project.projectCode,
+      name: project.name,
+      projectType: project.projectType,
+      status: importedStatus(project),
+      exportedAt: parsed.exportedAt ?? null,
+      counts: {
+        technologies: plan.technologies.length,
+        phases: plan.phases.length,
+        milestones: plan.milestones.length,
+        tasks: plan.tasks.length,
+        documents: plan.documents.length,
+      },
+      warnings: plan.warnings,
+      codeTaken,
+      suggestedCode,
+      duplicate,
+    };
+  }
+
+  /** Creates a new project from an export file, in one transaction, under the code and name chosen. */
+  async importFile(input: ProjectFileImportInput, user: AuthUser) {
+    const { project } = this.parseFile(input.file);
+    const plan = planProjectFile(project);
+    const status = importedStatus(project);
+    const stamp = `Imported from a project export file (${project.projectCode})`;
+    try {
+      const created = await this.prisma.$transaction(
+        async (tx) => {
+          const row = await tx.project.create({
+            data: {
+              projectCode: input.projectCode,
+              name: input.name,
+              description: project.description,
+              businessObjective: project.businessObjective,
+              projectType: project.projectType,
+              clientName: project.clientName,
+              status,
+              health: project.health,
+              priority: project.priority,
+              startDate: project.startDate,
+              targetDate: project.targetDate,
+              completedAt: completedAtFor(status, { status: "DRAFT", completedAt: null }) ? (project.completedAt ?? new Date()) : null,
+              repositoryUrl: project.repositoryUrl,
+              productionUrl: project.productionUrl,
+              stagingUrl: project.stagingUrl,
+              projectOwner: project.projectOwner,
+              notes: project.notes ? `${project.notes}\n\n${stamp}` : stamp,
+              tags: project.tags,
+              createdById: user.id,
+              technologies: { create: plan.technologies },
+            },
+          });
+          if (plan.phases.length) await tx.projectPhase.createMany({ data: plan.phases.map((phase) => ({ ...phase, projectId: row.id })) });
+          if (plan.milestones.length) {
+            await tx.milestone.createMany({
+              data: plan.milestones.map((milestone) => ({ ...milestone, projectId: row.id })),
+            });
+          }
+          if (plan.tasks.length) {
+            await tx.task.createMany({ data: plan.tasks.map((task) => ({ ...task, projectId: row.id, createdById: user.id })) });
+          }
+          for (const doc of plan.documents) {
+            await tx.document.create({
+              data: {
+                projectId: row.id,
+                title: doc.title,
+                category: doc.category,
+                format: "MARKDOWN",
+                content: doc.content,
+                isPublished: doc.isPublished,
+                createdById: user.id,
+                updatedById: user.id,
+                versions: {
+                  create: { versionNumber: 1, title: doc.title, category: doc.category, content: doc.content, changeNote: "Imported from a project export file", createdById: user.id },
+                },
+              },
+            });
+          }
+          return row;
+        },
+        { timeout: 60_000 },
+      );
+      await this.activity.record({
+        userId: user.id,
+        projectId: created.id,
+        entityType: "PROJECT",
+        entityId: created.id,
+        action: "IMPORTED",
+        description: `Imported project ${created.projectCode} · ${created.name} from an export file (${plan.phases.length} phases, ${plan.milestones.length} milestones, ${plan.tasks.length} tasks, ${plan.documents.length} documents)`,
+      });
+      return { projectId: created.id, projectCode: created.projectCode, name: created.name, warnings: plan.warnings };
+    } catch (error) {
+      if (
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") ||
+        (error instanceof Prisma.PrismaClientUnknownRequestError && /projects_project_code_lower_key/.test(error.message))
+      ) {
+        throw new ConflictException(`Project code ${input.projectCode} is already in use. Choose another code.`);
+      }
+      throw error;
+    }
+  }
+
+  private parseFile(file: unknown): ProjectFile {
+    const result = projectFileSchema.safeParse(file);
+    if (!result.success) throw new BadRequestException(`This file cannot be imported: ${describeFileError(result.error)}`);
+    return result.data;
   }
 
   private async analyse(raws: (RawProject | { key: string; name: string; error: string })[]): Promise<AnalysedCandidate[]> {

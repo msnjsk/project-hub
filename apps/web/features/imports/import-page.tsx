@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, ArrowLeft, CheckCircle2, ExternalLink, FileText, FolderOpen, GitBranch, Loader2, Lock, Search, XCircle } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CheckCircle2, ExternalLink, FileJson, FileText, FolderOpen, GitBranch, Loader2, Lock, Search, XCircle } from "lucide-react";
 import Link from "next/link";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -13,7 +13,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useApi } from "@/hooks/use-api";
 
 import { EDITABLE_STATUSES, PROJECT_TYPES, STATUS_LABELS, TYPE_LABELS, type EditableStatus, type ProjectType } from "../projects/constants";
-import { importsApi, type Candidate, type GithubRepo, type ImportItem, type ImportResult, type ImportSource } from "./api";
+import { importsApi, type Candidate, type GithubRepo, type ImportItem, type ImportResult, type ImportSource, type ProjectFilePreview, type ProjectFileResult } from "./api";
 import { canPickDirectory, dirFromFileList, MAX_DEPTH, MAX_PROJECTS, pickDirectory, scanFolder, type ScanProgress } from "./folder-scan";
 
 type Row = {
@@ -49,7 +49,7 @@ function rowProblem(row: Row, rows: Row[]): string | null {
 }
 
 export function ImportProjectsPage() {
-  const [tab, setTab] = useState<ImportSource>("local");
+  const [tab, setTab] = useState<ImportSource | "file">("local");
   const [rows, setRows] = useState<Row[] | null>(null);
   const [rowsSource, setRowsSource] = useState<ImportSource>("local");
 
@@ -68,20 +68,22 @@ export function ImportProjectsPage() {
         </Link>
         <h1 className="text-[22px] font-semibold tracking-[-0.03em] text-foreground">Import existing projects</h1>
         <p className="mt-1 text-[12px] text-muted-foreground">
-          Bring in projects from a folder on this computer or from GitHub. The hub reads each project&apos;s name, technology stack, repository link and README; you review everything before it is saved.
+          Bring in projects from a folder on this computer, from GitHub, or from a file made with a project&apos;s Export button. The hub reads each project&apos;s name, technology stack, repository link and README; you review everything before it is saved.
         </p>
       </div>
 
       {rows ? (
         <ReviewStep source={rowsSource} rows={rows} setRows={setRows} onBack={() => setRows(null)} />
       ) : (
-        <Tabs value={tab} onValueChange={(value) => setTab(value as ImportSource)}>
+        <Tabs value={tab} onValueChange={(value) => setTab(value as ImportSource | "file")}>
           <TabsList className="mb-4">
             <TabsTrigger value="local" className="gap-1.5 text-xs"><FolderOpen className="size-3.5" />Local folder</TabsTrigger>
             <TabsTrigger value="github" className="gap-1.5 text-xs"><GitBranch className="size-3.5" />GitHub</TabsTrigger>
+            <TabsTrigger value="file" className="gap-1.5 text-xs"><FileJson className="size-3.5" />Hub export file</TabsTrigger>
           </TabsList>
           <TabsContent value="local"><LocalSource onCandidates={(candidates) => showCandidates("local", candidates)} /></TabsContent>
           <TabsContent value="github"><GithubSource onCandidates={(candidates) => showCandidates("github", candidates)} /></TabsContent>
+          <TabsContent value="file"><ExportFileSource /></TabsContent>
         </Tabs>
       )}
     </div>
@@ -480,6 +482,188 @@ function ReviewStep({ source, rows, setRows, onBack }: { source: ImportSource; r
         </table>
       </div>
       <p className="text-[11px] text-muted-foreground">READMEs that look like they contain passwords, keys or tokens are not imported; the project is still created and the result says which lines to fix.</p>
+    </div>
+  );
+}
+
+/** Largest file the API accepts in one request (its JSON body limit is 2 MB). */
+const MAX_EXPORT_FILE = 1_900_000;
+
+function ExportFileSource() {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState<"reading" | "importing" | null>(null);
+  const [loaded, setLoaded] = useState<{ fileName: string; file: unknown; preview: ProjectFilePreview } | null>(null);
+  const [code, setCode] = useState("");
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<ProjectFileResult | null>(null);
+
+  const read = async (picked: File) => {
+    setError(null);
+    setResult(null);
+    setLoaded(null);
+    if (picked.size > MAX_EXPORT_FILE) {
+      setError(`"${picked.name}" is ${(picked.size / 1_000_000).toFixed(1)} MB; the import accepts files up to 1.9 MB.`);
+      return;
+    }
+    setBusy("reading");
+    try {
+      let file: unknown;
+      try {
+        file = JSON.parse(await picked.text());
+      } catch {
+        throw new Error(`"${picked.name}" is not a JSON file.`);
+      }
+      const preview = await importsApi.previewFile(file);
+      setLoaded({ fileName: picked.name, file, preview });
+      setCode(preview.suggestedCode);
+      setName(preview.name);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The file could not be read.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!loaded) return;
+    setError(null);
+    setBusy("importing");
+    try {
+      const created = await importsApi.importFile(loaded.file, code, name.trim());
+      setResult(created);
+      toast.success(`Imported ${created.projectCode} · ${created.name}`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The project could not be imported.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const codeProblem = code && !CODE_PATTERN.test(code) ? "Use 2–30 letters, digits or hyphens." : null;
+  const preview = loaded?.preview;
+  const counts = preview
+    ? [
+        ["technologies", preview.counts.technologies],
+        ["phases", preview.counts.phases],
+        ["milestones", preview.counts.milestones],
+        ["tasks", preview.counts.tasks],
+        ["documents", preview.counts.documents],
+      ]
+    : [];
+
+  return (
+    <div className={panel}>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="max-w-2xl space-y-2 text-[12px] text-muted-foreground">
+          <p className="text-sm font-medium text-foreground">Choose a project export file (.json)</p>
+          <p>
+            Make one from a project&apos;s <strong>Export</strong> button, on this hub or another. Importing creates a new project with its technology stack, phases, milestones, tasks and Markdown documents. Existing projects are never changed.
+          </p>
+          <p className="flex items-start gap-1.5"><Lock className="mt-0.5 size-3.5 shrink-0" />Documents that look like they hold secrets are left out. PDF files are not in the export, so upload them again afterwards.</p>
+        </div>
+        <Button size="sm" className="h-9 gap-1.5 text-[11px]" disabled={busy !== null} onClick={() => inputRef.current?.click()}>
+          {busy === "reading" ? <Loader2 className="size-3.5 animate-spin" /> : <FileJson className="size-3.5" />}
+          {loaded ? "Choose another file…" : "Choose file…"}
+        </Button>
+      </div>
+      <input
+        ref={inputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        data-testid="export-file-input"
+        onChange={(event) => {
+          const picked = event.target.files?.[0];
+          if (picked) void read(picked);
+          event.target.value = "";
+        }}
+      />
+
+      {error && (
+        <p className="mt-4 flex items-start gap-1.5 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[12px] text-destructive" role="alert">
+          <XCircle className="mt-0.5 size-3.5 shrink-0" />
+          {error}
+        </p>
+      )}
+
+      {preview && loaded && !result && (
+        <form onSubmit={submit} className="mt-5 space-y-4 border-t border-border/70 pt-5">
+          <div className="text-[12px] text-muted-foreground">
+            <p className="text-[13px] font-medium text-foreground">
+              {preview.projectCode} · {preview.name}
+            </p>
+            <p className="mt-0.5">
+              {loaded.fileName}
+              {preview.exportedAt ? ` · exported ${new Date(preview.exportedAt).toLocaleString()}` : ""} · {TYPE_LABELS[preview.projectType]} · {STATUS_LABELS[preview.status]}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {counts.map(([label, count]) => (
+                <Pill key={label as string} tone="bg-muted text-muted-foreground">{count} {label}</Pill>
+              ))}
+            </div>
+          </div>
+
+          {preview.duplicate && (
+            <p className="flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-400">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>
+                This looks like{" "}
+                <Link href={`/projects/${preview.duplicate.projectId}`} className="font-medium underline">
+                  {preview.duplicate.projectCode} · {preview.duplicate.name}
+                </Link>
+                {preview.duplicate.archived ? " (archived)" : ""}, which is already in the hub. Importing adds a second, separate project.
+              </span>
+            </p>
+          )}
+          {preview.warnings.length > 0 && (
+            <ul className="space-y-1 text-[12px] text-muted-foreground">
+              {preview.warnings.map((warning) => (
+                <li key={warning} className="flex items-start gap-1.5"><AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-600" />{warning}</li>
+              ))}
+            </ul>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-[180px_1fr]">
+            <label className="space-y-1 text-[11px] font-medium text-muted-foreground">
+              Project code
+              <Input value={code} onChange={(event) => setCode(event.target.value.toUpperCase())} className="h-9 font-mono text-[12px]" aria-invalid={Boolean(codeProblem)} />
+              {codeProblem ? <span className="text-destructive">{codeProblem}</span> : preview.codeTaken && <span>{preview.projectCode} is taken; a free code is suggested.</span>}
+            </label>
+            <label className="space-y-1 text-[11px] font-medium text-muted-foreground">
+              Name
+              <Input value={name} onChange={(event) => setName(event.target.value)} className="h-9 text-[12px]" />
+            </label>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" className="h-9 text-[11px]" disabled={busy !== null} onClick={() => { setLoaded(null); setError(null); }}>
+              Cancel
+            </Button>
+            <Button type="submit" size="sm" className="h-9 gap-1.5 text-[11px]" disabled={busy !== null || !name.trim() || !CODE_PATTERN.test(code)}>
+              {busy === "importing" ? <Loader2 className="size-3.5 animate-spin" /> : <FileJson className="size-3.5" />}
+              Import project
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {result && (
+        <div className="mt-5 space-y-2 border-t border-border/70 pt-5 text-[12px]">
+          <p className="flex items-center gap-1.5 font-medium text-foreground">
+            <CheckCircle2 className="size-4 text-emerald-600" />
+            Imported {result.projectCode} · {result.name}
+          </p>
+          <div className="flex gap-2">
+            <Button asChild size="sm" className="h-9 gap-1.5 text-[11px]">
+              <Link href={`/projects/${result.projectId}`}><ExternalLink className="size-3.5" />Open project</Link>
+            </Button>
+            <Button variant="outline" size="sm" className="h-9 text-[11px]" onClick={() => { setResult(null); setLoaded(null); inputRef.current?.click(); }}>
+              Import another file
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -16,6 +16,7 @@ import {
   type LocalAnalyseInput,
 } from "./imports.schemas";
 import { ImportsService } from "./imports.service";
+import { projectFileImportSchema, projectFilePreviewSchema, type ProjectFileImportInput } from "./project-file";
 
 /**
  * Imports existing projects. Local folders are scanned in the browser, which
@@ -50,6 +51,21 @@ export class ImportsController {
   @HttpCode(200)
   analyseLocal(@Body(new ZodValidationPipe(localAnalyseSchema)) body: LocalAnalyseInput) {
     return this.imports.analyseLocal(body);
+  }
+
+  /** Checks a file made by "Export project (JSON)" and says what importing it would create. */
+  @Post("file/preview")
+  @HttpCode(200)
+  previewFile(@Body(new ZodValidationPipe(projectFilePreviewSchema)) body: { file: unknown }) {
+    return this.imports.previewFile(body.file);
+  }
+
+  /** Creates a new project from an export file. */
+  @Post("file")
+  @HttpCode(200)
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  importFile(@Body(new ZodValidationPipe(projectFileImportSchema)) body: ProjectFileImportInput, @CurrentUser() user: AuthUser) {
+    return this.imports.importFile(body, user);
   }
 
   @Post("projects")

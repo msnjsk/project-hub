@@ -90,7 +90,26 @@ export function batches<T>(items: T[], maxCount: number): T[][] {
 
 const post = <T,>(path: string, body: unknown) => apiFetch<T>(path, { method: "POST", body: JSON.stringify(body) });
 
+export type DuplicateMatch = Candidate["duplicate"];
+
+export type ProjectFilePreview = {
+  projectCode: string;
+  name: string;
+  projectType: ProjectType;
+  status: EditableStatus;
+  exportedAt: string | null;
+  counts: { technologies: number; phases: number; milestones: number; tasks: number; documents: number };
+  warnings: string[];
+  codeTaken: boolean;
+  suggestedCode: string;
+  duplicate: DuplicateMatch;
+};
+
+export type ProjectFileResult = { projectId: string; projectCode: string; name: string; warnings: string[] };
+
 export const importsApi = {
+  previewFile: (file: unknown) => post<ProjectFilePreview>("/imports/file/preview", { file }),
+  importFile: (file: unknown, projectCode: string, name: string) => post<ProjectFileResult>("/imports/file", { file, projectCode, name }),
   status: () => apiFetch<{ github: { tokenConfigured: boolean } }>("/imports/status"),
   githubRepos: (source: string) =>
     apiFetch<{ owner: string; repos: GithubRepo[]; authenticated: boolean }>(`/imports/github/repos?source=${encodeURIComponent(source)}`),
