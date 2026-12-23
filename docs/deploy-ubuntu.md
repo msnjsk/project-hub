@@ -304,3 +304,12 @@ docker compose exec api node dist/scripts/backup.js restore <backup-id> --confir
 
 Never run `docker compose down -v` or `docker volume prune` on this server.
 Both delete the database, the uploads and the backups.
+
+## 11. Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| **502 Bad Gateway** | nginx cannot reach the api or web container. Run `docker compose ps`: every service must be `running (healthy)`. If one is restarting or missing, read its log (`docker compose logs --tail=80 api` or `web`). The web container only starts after the api is healthy, so an api failure also takes the pages down. If everything is healthy, recreate nginx: `docker compose up -d --force-recreate nginx`. Builds before 23 Dec 2026 had an nginx config that kept a recreated container's old address; pull the current `infrastructure/nginx/nginx.conf`. |
+| **403 "Origin not allowed." at sign-in** | `APP_ORIGIN` does not match the address in the browser bar (scheme, host and port). Fix `.env`, then `docker compose up -d api`; `restart` does not reload `.env`. |
+| **Signed in but sent straight back to the login page** | `COOKIE_SECURE=true` on plain `http://`. Use `false` for HTTP, `true` only with HTTPS. |
+| **Build fails with "Cannot find module ./backups/…"** | Source folders were missing from the copy. Pull the current `.gitignore`/`.dockerignore` and make sure `apps/api/src/backups` and `apps/web/features/backups` exist on the server. |
