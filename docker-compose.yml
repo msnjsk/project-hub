@@ -1,0 +1,90 @@
+# Company Project Hub — self-hosted stack (PRD §9).
+#   cp .env.example .env   # then fill it in
+#   docker compose up -d --build
+# Only nginx publishes a port. PostgreSQL stays on the private Docker network.
+# Deployment guide: docs/deployment.md
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cph}
+      POSTGRES_USER: ${POSTGRES_USER:-cph}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/api.Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      API_PORT: 4000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cph}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cph}?schema=public
+      WEB_ORIGIN: ${APP_ORIGIN:-http://localhost}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-12}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TRUST_PROXY_HOPS: 1
+      STORAGE_DIR: /app/storage
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+      VAULT_ITEM_URL_TEMPLATE: ${VAULT_ITEM_URL_TEMPLATE:-}
+      # Backups (docs/backup-restore.md). The key is required; keep a copy in your vault.
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      BACKUP_DIR: /app/backups
+      BACKUP_OFFSITE_DIR: ${BACKUP_OFFSITE_DIR:-}
+      BACKUP_DAILY_AT: ${BACKUP_DAILY_AT-02:30}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      HOSTINGER_API_TOKEN: ${HOSTINGER_API_TOKEN:-}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - uploads:/app/storage
+      - backups:/app/backups
+      # Second backup location: point BACKUP_OFFSITE_HOST_DIR at a NAS share or
+      # external disk and set BACKUP_OFFSITE_DIR=/app/offsite.
+      - ${BACKUP_OFFSITE_HOST_DIR:-./backups-offsite}:/app/offsite
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/api/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  web:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/web.Dockerfile
+    restart: unless-stopped
+    environment:
+      SESSION_COOKIE_NAME: cph_session
+    depends_on:
+      api:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      # HTTP_BIND limits which host address listens, e.g. a VPN address (100.x.y.z for
+      # Tailscale) or 127.0.0.1 behind another proxy. Docker-published ports bypass ufw.
+      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-80}:80"
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - web
+      - api
+
+volumes:
+  pgdata:
+  uploads:
+  backups:

@@ -1,0 +1,15 @@
+**/node_modules
+**/dist
+**/.next
+**/*.tsbuildinfo
+.env
+.env.*
+.archive
+.cache
+.git
+docs
+*.md
+**/storage
+**/backups
+backups-offsite
+*.cphbak

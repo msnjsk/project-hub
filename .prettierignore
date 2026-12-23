@@ -1,0 +1,7 @@
+node_modules
+dist
+.next
+.archive
+.cache
+package-lock.json
+apps/api/prisma/migrations

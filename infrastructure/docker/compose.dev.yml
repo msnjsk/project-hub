@@ -1,0 +1,7 @@
+# Development only: publishes PostgreSQL on this machine's loopback interface so
+# the API running on the host (npm run dev) can reach it. Never use in production,
+# where the database stays private to the Docker network (PRD §9.2).
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
