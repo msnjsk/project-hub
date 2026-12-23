@@ -12,9 +12,11 @@ next-env.d.ts
 !.env.example
 
 # Uploaded files and backup archives
-storage/
-backups/
-backups-offsite/
+/storage/
+apps/api/storage/
+/backups/
+apps/api/backups/
+/backups-offsite/
 *.cphbak
 
 # Logs

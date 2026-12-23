@@ -9,7 +9,9 @@
 .git
 docs
 *.md
-**/storage
-**/backups
+storage
+apps/api/storage
+backups
+apps/api/backups
 backups-offsite
 *.cphbak
